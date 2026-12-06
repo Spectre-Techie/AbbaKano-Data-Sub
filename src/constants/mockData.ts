@@ -67,10 +67,14 @@ export interface TransactionRecord {
   timestamp: number;
   network?: TelcoNetworkId | string;
   recipient: string;
+  planName?: string;
+  bundleType?: string;
+  duration?: string;
   billerName?: string;
   token?: string; // e.g. for electricity or exam pin
   serialNumber?: string;
   units?: string;
+  providerResponse?: Record<string, any>;
   metadata?: Record<string, any>;
 }
 

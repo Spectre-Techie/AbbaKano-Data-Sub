@@ -11,9 +11,13 @@ export interface DataPlan {
   type?: string;
   purchaseAvailable?: boolean;
   planToken?: string;
+  fetchedAt?: number;
 }
 
-const planCache = new Map<string, { plans: DataPlan[]; expiresAt: number }>();
+// Keep client cache safely below the backend selectionToken 15-minute (900s) TTL
+const PLAN_CACHE_TTL_MS = 5 * 60 * 1000;
+
+const planCache = new Map<string, { plans: DataPlan[]; fetchedAt: number; expiresAt: number }>();
 const planRequests = new Map<string, Promise<DataPlan[]>>();
 
 function planCapacity(label: string) {
@@ -34,18 +38,40 @@ function sortPlans(plans: DataPlan[]) {
   });
 }
 
+export function invalidateDataPlansCache(network?: string): void {
+  if (network) {
+    planCache.delete(network.toUpperCase());
+  } else {
+    planCache.clear();
+  }
+}
+
+export function isDataPlansStale(plans: DataPlan[], maxAgeMs = PLAN_CACHE_TTL_MS): boolean {
+  if (!plans || plans.length === 0) return true;
+  const fetchedAt = plans[0]?.fetchedAt;
+  if (!fetchedAt) return true;
+  return Date.now() - fetchedAt >= maxAgeMs;
+}
+
 export const fetchDataPlans = async (
   network = 'MTN',
   category?: 'GENERAL' | 'SME' | 'GIFTING' | 'DIRECT',
+  forceRefresh = false,
 ): Promise<DataPlan[]> => {
   const cacheKey = network.toUpperCase();
+  if (forceRefresh) {
+    planCache.delete(cacheKey);
+  }
   const cached = planCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return category
       ? cached.plans.filter((plan) => plan.planType.toUpperCase() === category)
       : cached.plans;
   }
-  const pending = planRequests.get(cacheKey);
+  if (cached) {
+    planCache.delete(cacheKey);
+  }
+  const pending = !forceRefresh ? planRequests.get(cacheKey) : undefined;
   if (pending) {
     const plans = await pending;
     return category
@@ -66,7 +92,7 @@ export const fetchDataPlans = async (
         }[];
         message?: string;
       }>('data-services', {
-        body: { network },
+        body: { network: cacheKey },
       });
 
       if (error) {
@@ -83,9 +109,10 @@ export const fetchDataPlans = async (
       }
 
       if (!data) throw new ApiError('We could not load data plans right now. Please try again.', 400);
+      const now = Date.now();
       const plans = sortPlans((data.plans || []).map((plan) => ({
-        id: `${network}-${plan.code}`,
-        network,
+        id: `${cacheKey}-${plan.code}`,
+        network: cacheKey,
         dataAmount: plan.label,
         price: Number(plan.price),
         validity: '',
@@ -93,8 +120,9 @@ export const fetchDataPlans = async (
         type: plan.category || 'GENERAL',
         planToken: plan.selectionToken,
         purchaseAvailable: plan.purchaseAvailable !== false,
+        fetchedAt: now,
       })));
-      planCache.set(cacheKey, { plans, expiresAt: Date.now() + 15 * 60 * 1000 });
+      planCache.set(cacheKey, { plans, fetchedAt: now, expiresAt: now + PLAN_CACHE_TTL_MS });
       return plans;
     } finally {
       planRequests.delete(cacheKey);
@@ -120,6 +148,9 @@ export const getCachedPlans = (
       ? cached.plans.filter((plan) => plan.planType.toUpperCase() === category)
       : cached.plans;
   }
+  if (cached && cached.expiresAt <= Date.now()) {
+    planCache.delete(cacheKey);
+  }
   return null;
 };
 
@@ -127,4 +158,3 @@ export const preloadDataPlans = async (): Promise<void> => {
   const networks = ['MTN', 'AIRTEL', 'GLO', '9MOBILE'];
   await Promise.allSettled(networks.map((net) => fetchDataPlans(net)));
 };
-

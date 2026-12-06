@@ -5,6 +5,8 @@ import { ApiError, createIdempotencyKey } from '@/lib/api';
 import { supabase, extractFunctionError } from '@/lib/supabase';
 import { useApp } from './AppContext';
 import { authenticateBiometric, getBiometricTransactionPin, clearBiometricTransactionPin } from '@/services/biometricService';
+import { formatExactTimestamp, resolveDataBundleDetails } from '@/services/dataReceiptService';
+import { invalidateDataPlansCache } from '@/services/dataService';
 
 export interface CheckoutDraft {
   type: TransactionType;
@@ -36,6 +38,7 @@ interface CheckoutContextType {
   isReceiptOpen: boolean;
   isProcessing: boolean;
   paymentSuccessCount: number;
+  purchaseFailureCount: number;
   draft: CheckoutDraft | null;
   activeReceipt: TransactionRecord | null;
   purchaseError: string | null;
@@ -55,6 +58,7 @@ export const CheckoutProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const { refreshData, setMainBalance } = useApp();
   const [draft, setDraft] = useState<CheckoutDraft | null>(null);
   const [paymentSuccessCount, setPaymentSuccessCount] = useState(0);
+  const [purchaseFailureCount, setPurchaseFailureCount] = useState(0);
   const [isSheetOpen, setIsSheetOpen] = useState(false);
   const [isPinModalOpen, setIsPinModalOpen] = useState(false);
   const [isReceiptOpen, setIsReceiptOpen] = useState(false);
@@ -166,7 +170,12 @@ export const CheckoutProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         failed: 'FAILED',
       };
 
-      const isSuccess = (result.status || 'success').toLowerCase() === 'success';
+      const normalizedStatus = (result.status || 'success').toLowerCase();
+      if (normalizedStatus === 'failed') {
+        throw new Error(result.message || 'Transaction failed. Please try again.');
+      }
+
+      const isSuccess = normalizedStatus === 'success';
       let token = result.token || (result as any).voucher?.pin;
       let serialNumber = (result as any).voucher?.serialNumber;
       if (result.pins) {
@@ -183,23 +192,46 @@ export const CheckoutProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
 
+      const exactTimestampStr = formatExactTimestamp(new Date());
+      const dataDetails =
+        draft.type === 'DATA'
+          ? resolveDataBundleDetails({
+              rawLabel: draft.planName || draft.metadata?.plan_label || draft.title,
+              category: draft.metadata?.category,
+              fallbackDuration: draft.metadata?.duration,
+              network: draft.network ? String(draft.network) : undefined,
+            })
+          : null;
+
       const newTx: TransactionRecord = {
         id: result.reference || (result as any).voucher?.reference || `tx-${Date.now()}`,
         reference: result.reference || (result as any).voucher?.reference || `ABK-${Date.now()}`,
         type: draft.type,
-        title: draft.title,
-        description: `${draft.serviceName} to ${draft.recipient}`,
+        title: dataDetails ? `${dataDetails.network} ${dataDetails.headline}` : draft.title,
+        description: dataDetails
+          ? `${dataDetails.planDisplay} (${dataDetails.bundleType}) to ${draft.recipient}`
+          : `${draft.serviceName} to ${draft.recipient}`,
         amount: draft.amount,
         fee: draft.fee,
         status: txStatusMap[result.status || 'success'] || 'SUCCESSFUL',
-        date: 'Just now',
+        date: exactTimestampStr,
         timestamp: Date.now(),
         network: draft.network,
         recipient: draft.recipient,
+        planName: dataDetails?.planDisplay || draft.planName,
+        bundleType: dataDetails?.bundleType,
+        duration: dataDetails?.duration,
         billerName: draft.billerName,
         token,
         serialNumber,
-        metadata: (result as any).voucher || draft.metadata,
+        metadata: dataDetails
+          ? {
+              ...(draft.metadata || {}),
+              plan_label: dataDetails.planDisplay,
+              bundle_type: dataDetails.bundleType,
+              duration: dataDetails.duration,
+            }
+          : ((result as any).voucher || draft.metadata),
         units: result.units
           ? (result.units.toLowerCase().includes('kwh') ? result.units : `${result.units} kWh`)
           : draft.units,
@@ -234,6 +266,22 @@ export const CheckoutProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         msg = await extractFunctionError(err, 'Purchase failed. Please verify your PIN and balance.');
       }
       setPurchaseError(msg);
+      setPurchaseFailureCount((prev) => prev + 1);
+
+      // Rotate idempotency key on definitive rejections so retries or plan switches never hit
+      // a stale 409 "already failed" error, and invalidate stale data plan tokens.
+      const lowerMsg = msg.toLowerCase();
+      const isPendingAmbiguity =
+        lowerMsg.includes('being checked') ||
+        lowerMsg.includes('already being processed') ||
+        lowerMsg.includes('finalized');
+      if (!isPendingAmbiguity) {
+        setDraft((curr) => (curr ? { ...curr, idempotencyKey: createIdempotencyKey() } : null));
+      }
+      if (draft?.type === 'DATA') {
+        invalidateDataPlansCache(draft?.network ? String(draft.network) : undefined);
+      }
+
       return { success: false, error: msg };
     } finally {
       isExecutingRef.current = false;
@@ -285,9 +333,11 @@ export const CheckoutProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         serviceName: activeReceipt.title,
         network: activeReceipt.network,
         recipient: activeReceipt.recipient,
+        planName: activeReceipt.planName,
         amount: activeReceipt.amount,
         fee: activeReceipt.fee,
         billerName: activeReceipt.billerName,
+        metadata: activeReceipt.metadata,
       });
     }
   };
@@ -300,6 +350,7 @@ export const CheckoutProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         isReceiptOpen,
         isProcessing,
         paymentSuccessCount,
+        purchaseFailureCount,
         draft,
         activeReceipt,
         purchaseError,

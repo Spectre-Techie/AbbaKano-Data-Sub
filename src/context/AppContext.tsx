@@ -8,7 +8,8 @@ import {
 } from '@/constants/mockData';
 import { getPalette, setActiveThemeMode, PaletteType } from '@/constants/theme';
 import { supabase, extractFunctionError } from '@/lib/supabase';
-import { preloadDataPlans } from '@/services/dataService';
+import { getCachedPlans, preloadDataPlans } from '@/services/dataService';
+import { formatExactTimestamp, resolveDataBundleDetails } from '@/services/dataReceiptService';
 import { useAuth, AuthUser } from './AuthContext';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
@@ -158,23 +159,52 @@ function mapServerTx(tx: any): TransactionRecord {
     ''
   ).toString().trim();
 
+  const dataDetails = isDataTx
+    ? resolveDataBundleDetails({
+        rawLabel: tx.planLabel || meta.plan_label || tx.label,
+        category: meta.category || meta.bundle_type,
+        fallbackDuration: meta.duration,
+        network: tx.network,
+        planCode: tx.planCode || meta.plan_code,
+        providerResponse: pr,
+        cachedPlans: tx.network ? getCachedPlans(String(tx.network)) : null,
+      })
+    : null;
+
+  const resolvedTitle = dataDetails
+    ? `${dataDetails.network} ${dataDetails.headline}`
+    : String(tx.label || tx.type || 'Transaction');
+
   return {
     id: String(tx.id ?? refString),
     reference: refString,
     type: txType,
-    title: String(tx.label || tx.type || 'Transaction'),
-    description: String(tx.label || ''),
+    title: resolvedTitle,
+    description: dataDetails ? dataDetails.planDisplay : String(tx.label || ''),
     amount: Number(tx.amount || 0),
     fee: 0,
     status,
-    date: tx.created_at ? new Date(tx.created_at).toLocaleDateString('en-NG') : 'Recently',
+    date: tx.created_at ? formatExactTimestamp(tx.created_at) : formatExactTimestamp(new Date()),
     timestamp: tx.created_at ? new Date(tx.created_at).getTime() : Date.now(),
+    network: tx.network || undefined,
     recipient: String(tx.recipient || tx.account_number || ''),
+    planName: dataDetails?.planDisplay,
+    bundleType: dataDetails?.bundleType,
+    duration: dataDetails?.duration,
     token: token || undefined,
     units,
     serialNumber: serialNumber || undefined,
     billerName: billerName || undefined,
-    metadata: meta,
+    providerResponse: pr,
+    metadata: dataDetails
+      ? {
+          ...meta,
+          plan_label: dataDetails.planDisplay,
+          bundle_type: dataDetails.bundleType,
+          duration: dataDetails.duration,
+          plan_code: tx.planCode || meta.plan_code,
+        }
+      : meta,
   };
 }
 
@@ -349,12 +379,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     lastRefreshRef.current = now;
 
     try {
-      const [walletRes, txRes, depositRes, referralRes, resvRes] = await Promise.allSettled([
+      const [walletRes, txRes, depositRes, referralRes, resvRes, ledgerRes] = await Promise.allSettled([
         supabase.from('wallets').select('balance_kobo').eq('user_id', user.id).maybeSingle(),
         supabase.from('vtu_transactions').select('id, transaction_type, amount_kobo, status, created_at, account_number, phone_number, network, provider_reference, provider_response, metadata').eq('user_id', user.id).order('created_at', { ascending: false }).limit(100),
         supabase.from('deposits').select('id, amount_kobo, status, created_at, reference').eq('user_id', user.id).order('created_at', { ascending: false }).limit(100),
         supabase.functions.invoke('referral-services', { body: { action: 'summary' } }),
         supabase.from('wallet_reservations').select('amount_kobo').eq('user_id', user.id).eq('status', 'held'),
+        supabase.from('wallet_ledger').select('transaction_id, description, metadata').eq('user_id', user.id).order('created_at', { ascending: false }).limit(150),
       ]);
 
       const ONE_HOUR_MS = 60 * 60 * 1000;
@@ -378,11 +409,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       if (txRes.status === 'fulfilled' && !txRes.value.error) {
+        const ledgerByTxId = new Map<string, { planLabel?: string; planCode?: string }>();
+        if (ledgerRes.status === 'fulfilled' && !ledgerRes.value.error && Array.isArray(ledgerRes.value.data)) {
+          for (const entry of ledgerRes.value.data) {
+            if (entry.transaction_id != null) {
+              const metaObj = (entry.metadata && typeof entry.metadata === 'object' ? entry.metadata : {}) as Record<string, any>;
+              const planLabel = typeof metaObj.plan_label === 'string' && metaObj.plan_label.trim()
+                ? metaObj.plan_label.trim()
+                : (typeof entry.description === 'string' && entry.description.trim() ? entry.description.trim() : undefined);
+              const planCode = typeof metaObj.plan_code === 'string' ? metaObj.plan_code : undefined;
+              ledgerByTxId.set(String(entry.transaction_id), { planLabel, planCode });
+            }
+          }
+        }
+
         const vtuTransactions = (txRes.value.data || [])
           .filter((tx) => !isPendingExpired(tx.status, tx.created_at))
           .map((tx) => {
             const networkLabel = tx.network ? `${tx.network} ` : '';
             const typeLabel = String(tx.transaction_type || '').toUpperCase();
+            const ledgerInfo = ledgerByTxId.get(String(tx.id));
             return mapServerTx({
               ...tx,
               type: String(tx.transaction_type || '').toLowerCase(),
@@ -391,6 +437,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               recipient: tx.phone_number || tx.account_number || '',
               reference: tx.provider_reference || String(tx.id),
               network: tx.network,
+              planLabel: ledgerInfo?.planLabel,
+              planCode: ledgerInfo?.planCode,
               provider_response: tx.provider_response,
               metadata: tx.metadata,
             });

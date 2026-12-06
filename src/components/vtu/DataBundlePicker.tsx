@@ -9,6 +9,7 @@ import {
   Alert,
   Platform,
   Keyboard,
+  AppState,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { PaletteType, Rounded, Spacing } from '@/constants/theme';
@@ -19,7 +20,8 @@ import { TelcoNetworkSelector } from '@/components/vtu/TelcoNetworkSelector';
 import { useTelcoDetector } from '@/hooks/useTelcoDetector';
 import { useCheckout } from '@/context/CheckoutContext';
 import { useApp } from '@/context/AppContext';
-import { DataPlan, fetchDataPlans, getCachedPlans } from '@/services/dataService';
+import { DataPlan, fetchDataPlans, getCachedPlans, isDataPlansStale } from '@/services/dataService';
+import { extractPlanDuration } from '@/services/dataReceiptService';
 import { ApiError } from '@/lib/api';
 
 interface DataBundlePickerProps {
@@ -45,24 +47,21 @@ export function parsePlanInfo(rawLabel: string, fallbackValidity?: string): Pars
 
   let capacity = '';
   if (speedMatch) {
-    capacity = `${speedMatch[1]} ${speedMatch[2].toUpperCase()}`;
+    capacity = `${speedMatch[1].replace(/\.0+$/, '')} ${speedMatch[2].toUpperCase()}`;
   } else if (sizeMatch) {
-    capacity = `${sizeMatch[1]} ${sizeMatch[2].toUpperCase()}`;
+    capacity = `${sizeMatch[1].replace(/\.0+$/, '')}${sizeMatch[2].toUpperCase()}`;
   } else {
     // If format like "data_share_500mb"
     const underscoreMatch = label.match(/(\d+)\s*(mb|gb)/i);
     if (underscoreMatch) {
-      capacity = `${underscoreMatch[1]} ${underscoreMatch[2].toUpperCase()}`;
+      capacity = `${underscoreMatch[1]}${underscoreMatch[2].toUpperCase()}`;
     } else {
       capacity = label.replace(/[_-]/g, ' ').split(/\s+/).slice(0, 2).join(' ') || 'Data';
     }
   }
 
-  // 3. Extract validity: e.g. 30 days, 1 day, 7 days, 24 hrs, 1 month
-  const valMatch = label.match(/(\d+\s*(?:day|days|month|months|hrs|hours|wk|wks|weeks?))/i);
-  let validity = valMatch ? valMatch[0] : (fallbackValidity && fallbackValidity !== 'Available' ? fallbackValidity : '30 Days');
-  // Normalize formatting: "1days" -> "1 Day", "30days" -> "30 Days"
-  validity = validity.replace(/(\d+)\s*days?/i, (_m, d) => `${d} ${d === '1' ? 'Day' : 'Days'}`);
+  // 3. Extract validity accurately (supports both numeric "7 Days" and word "Weekly"/"Daily"/"Monthly")
+  const validity = extractPlanDuration(label, fallbackValidity) || '30 Days';
 
   // 4. Extract tag
   let tag: string | null = null;
@@ -124,7 +123,7 @@ export const DataBundlePicker: React.FC<DataBundlePickerProps> = ({
   }, []);
 
   const { detectedNetwork } = useTelcoDetector(recipientNumber);
-  const { startCheckout, paymentSuccessCount } = useCheckout();
+  const { startCheckout, paymentSuccessCount, purchaseFailureCount } = useCheckout();
 
   const clearInputs = () => {
     setRecipientNumber('');
@@ -138,10 +137,50 @@ export const DataBundlePicker: React.FC<DataBundlePickerProps> = ({
     }
   }, [paymentSuccessCount]);
 
+  // Refresh plans (and fresh selectionTokens) automatically after any checkout failure
+  // so subsequent attempts on another plan never reuse an expired or stale selectionToken.
+  const prevFailureCountRef = React.useRef(purchaseFailureCount);
+  useEffect(() => {
+    if (purchaseFailureCount > prevFailureCountRef.current) {
+      prevFailureCountRef.current = purchaseFailureCount;
+      let cancelled = false;
+      fetchDataPlans(selectedNetwork, undefined, true)
+        .then((response) => {
+          if (cancelled || !response) return;
+          setPlans(response.map((plan) => ({ ...plan, resellerDiscount: 0 })));
+          setPlansError(null);
+        })
+        .catch(() => {
+          // Keep existing plans if offline; user will get a clear network error on retry
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [purchaseFailureCount, selectedNetwork]);
+
+  // Re-fetch fresh plans when returning to foreground if current plan tokens are stale
+  const plansRef = React.useRef(plans);
+  plansRef.current = plans;
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' && isDataPlansStale(plansRef.current)) {
+        void fetchDataPlans(selectedNetwork, undefined, true)
+          .then((response) => {
+            if (response) {
+              setPlans(response.map((plan) => ({ ...plan, resellerDiscount: 0 })));
+            }
+          })
+          .catch(() => {});
+      }
+    });
+    return () => sub.remove();
+  }, [selectedNetwork]);
+
   useEffect(() => {
     let cancelled = false;
     const cached = getCachedPlans(selectedNetwork);
-    if (cached && cached.length > 0) {
+    if (cached && cached.length > 0 && !isDataPlansStale(cached)) {
       setPlans(cached.map((plan) => ({ ...plan, resellerDiscount: 0 })));
       setPlansLoading(false);
       return;
@@ -186,18 +225,24 @@ export const DataBundlePicker: React.FC<DataBundlePickerProps> = ({
     }
 
     const parsed = parsePlanInfo(activePlan.dataAmount, activePlan.validity);
-    const cleanPlan = parsed.capacity ? `${parsed.capacity} (${parsed.validity})` : activePlan.dataAmount;
+    const fullPlanLabel = activePlan.dataAmount || `${parsed.capacity} (${parsed.validity})`;
 
     startCheckout({
       type: 'DATA',
-      title: `${selectedNetwork} Data (${activePlan.type || 'Bundle'})`,
+      title: `${selectedNetwork} ${parsed.capacity} (${parsed.validity})`,
       serviceName: `${selectedNetwork} Data`,
       network: selectedNetwork,
       recipient: recipientNumber,
-      planName: cleanPlan,
+      planName: fullPlanLabel,
       amount: activePlan.price,
       fee: 0,
       planToken: (activePlan as DataPlan & { planToken?: string }).planToken,
+      metadata: {
+        plan_label: fullPlanLabel,
+        category: activePlan.planType || activePlan.type || dataType,
+        duration: parsed.validity,
+        capacity: parsed.capacity,
+      },
       onSuccess: clearInputs,
     });
   };

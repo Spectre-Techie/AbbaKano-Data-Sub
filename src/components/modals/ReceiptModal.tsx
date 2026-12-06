@@ -1,22 +1,33 @@
-import React, { useState, useMemo } from 'react';
+import { Button } from "@/components/common/Button";
+import { ExamSlipModal } from "@/components/modals/ExamSlipModal";
+import { PaletteType, Rounded, Spacing } from "@/constants/theme";
+import { useApp } from "@/context/AppContext";
+import { useCheckout } from "@/context/CheckoutContext";
 import {
-  View,
-  Text,
-  StyleSheet,
-  Modal,
-  ScrollView,
-  Pressable,
-  Platform,
-  Share,
-} from 'react-native';
-import * as Clipboard from 'expo-clipboard';
-import { Ionicons, MaterialCommunityIcons, MaterialIcons } from '@expo/vector-icons';
-import { PaletteType, Rounded, Spacing } from '@/constants/theme';
-import { useCheckout } from '@/context/CheckoutContext';
-import { useApp } from '@/context/AppContext';
-import { Button } from '@/components/common/Button';
-import { shareOrDownloadElectricityReceipt } from '@/services/receiptPdfService';
-import { ExamSlipModal } from '@/components/modals/ExamSlipModal';
+    DataReceiptCaptureView,
+    DataReceiptViewHandle,
+    downloadDataReceiptAsImage,
+    getTransactionDataDetails,
+    shareDataReceiptAsImage,
+} from "@/services/dataReceiptService";
+import { shareOrDownloadElectricityReceipt } from "@/services/receiptPdfService";
+import {
+    Ionicons,
+    MaterialCommunityIcons,
+    MaterialIcons,
+} from "@expo/vector-icons";
+import * as Clipboard from "expo-clipboard";
+import React, { useMemo, useRef, useState } from "react";
+import {
+    Modal,
+    Platform,
+    Pressable,
+    ScrollView,
+    Share,
+    StyleSheet,
+    Text,
+    View,
+} from "react-native";
 
 export const ReceiptModal: React.FC = () => {
   const { isReceiptOpen, closeReceipt, activeReceipt } = useCheckout();
@@ -25,6 +36,11 @@ export const ReceiptModal: React.FC = () => {
   const [tokenCopied, setTokenCopied] = useState(false);
   const [refCopied, setRefCopied] = useState(false);
   const [showExamSlip, setShowExamSlip] = useState(false);
+  const [imageActionBusy, setImageActionBusy] = useState<
+    "share" | "download" | null
+  >(null);
+  const [receiptNotice, setReceiptNotice] = useState<string | null>(null);
+  const dataReceiptRef = useRef<DataReceiptViewHandle | null>(null);
 
   if (!activeReceipt) return null;
 
@@ -43,32 +59,61 @@ export const ReceiptModal: React.FC = () => {
 
   const handleShareGeneric = async () => {
     try {
-      const summary = `--- ABBA KANO RECEIPT ---\n` +
+      const summary =
+        `--- ABBA KANO RECEIPT ---\n` +
         `Service: ${activeReceipt.title}\n` +
         `Beneficiary: ${activeReceipt.recipient}\n` +
         `Amount: ₦${activeReceipt.amount.toLocaleString()}\n` +
         `Reference: ${activeReceipt.reference}\n` +
         `Date: ${activeReceipt.date}\n` +
         `Status: COMPLETED\n` +
-        (activeReceipt.token ? `Token: ${activeReceipt.token}\n` : '');
-      await Share.share({ message: summary, title: `Receipt ${activeReceipt.reference}` });
+        (activeReceipt.token ? `Token: ${activeReceipt.token}\n` : "");
+      await Share.share({
+        message: summary,
+        title: `Receipt ${activeReceipt.reference}`,
+      });
     } catch {}
   };
 
-  const isDataBundle = activeReceipt.type === 'DATA';
-  const isElectricity = activeReceipt.type === 'ELECTRICITY';
-  const isEducation = activeReceipt.type === 'EDUCATION';
+  const isDataBundle = activeReceipt.type === "DATA";
+  const isElectricity = activeReceipt.type === "ELECTRICITY";
+  const isEducation = activeReceipt.type === "EDUCATION";
+  const dataDetails = isDataBundle
+    ? getTransactionDataDetails(activeReceipt)
+    : null;
+
+  const handleCloseReceipt = () => {
+    setReceiptNotice(null);
+    closeReceipt();
+  };
 
   return (
     <Modal
       visible={isReceiptOpen}
       transparent
       animationType="slide"
-      onRequestClose={closeReceipt}
+      onRequestClose={handleCloseReceipt}
     >
       <View style={styles.backdrop}>
+        {/* Offscreen High-Contrast Receipt Card for PNG Capture (Strictly No Price) */}
+        {isDataBundle && (
+          <View
+            pointerEvents="none"
+            collapsable={false}
+            style={styles.offscreenCapture}
+          >
+            <DataReceiptCaptureView
+              ref={dataReceiptRef}
+              transaction={activeReceipt}
+            />
+          </View>
+        )}
+
         <View style={styles.container}>
-          <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            contentContainerStyle={styles.scrollContent}
+          >
             {/* Success Icon Badge */}
             <View style={styles.successIconOuter}>
               <View style={styles.successIconInner}>
@@ -77,12 +122,16 @@ export const ReceiptModal: React.FC = () => {
             </View>
 
             <Text style={styles.receiptTitle}>Transaction Successful</Text>
-            <Text style={styles.receiptSubtitle}>Payment processed and delivered instantly</Text>
+            <Text style={styles.receiptSubtitle}>
+              Payment processed and delivered instantly
+            </Text>
 
-            {/* Total Amount / Bundle Purchased Banner */}
+            {/* Total Amount / Bundle Purchased Banner (Price Hidden for Data Bundles) */}
             <View style={styles.amountBanner}>
               <Text style={styles.amountBannerLabel}>
-                {isDataBundle ? 'BUNDLE PURCHASED' : 'AMOUNT PAID'}
+                {isDataBundle
+                  ? `${dataDetails?.network || "DATA"} BUNDLE DELIVERED`
+                  : "AMOUNT PAID"}
               </Text>
               <Text
                 style={[
@@ -90,8 +139,15 @@ export const ReceiptModal: React.FC = () => {
                   isDataBundle && styles.bundleTitleBannerValue,
                 ]}
               >
-                {isDataBundle ? activeReceipt.title : `₦${activeReceipt.amount.toLocaleString()}`}
+                {isDataBundle && dataDetails
+                  ? dataDetails.headline
+                  : `₦${activeReceipt.amount.toLocaleString()}`}
               </Text>
+              {isDataBundle && dataDetails && (
+                <Text style={styles.bundleSubMeta}>
+                  {dataDetails.bundleType} • Validity: {dataDetails.duration}
+                </Text>
+              )}
             </View>
 
             {/* Electricity Token or Exam PIN Special Card */}
@@ -99,35 +155,48 @@ export const ReceiptModal: React.FC = () => {
               <View style={styles.tokenCard}>
                 <View style={styles.tokenHeader}>
                   <MaterialCommunityIcons
-                    name={isEducation ? 'school' : 'lightning-bolt'}
+                    name={isEducation ? "school" : "lightning-bolt"}
                     size={16}
-                    color={isDark ? Palette.primaryLight : '#2563EB'}
+                    color={isDark ? Palette.primaryLight : "#2563EB"}
                   />
                   <Text style={styles.tokenHeaderTitle}>
-                    {isEducation ? 'EXAMINATION e-PIN' : 'PREPAID METER TOKEN'}
+                    {isEducation ? "EXAMINATION e-PIN" : "PREPAID METER TOKEN"}
                   </Text>
                 </View>
                 <View style={styles.tokenCodeContainer}>
-                  <Text style={styles.tokenValue} selectable>{activeReceipt.token}</Text>
+                  <Text style={styles.tokenValue} selectable>
+                    {activeReceipt.token}
+                  </Text>
                 </View>
                 <View style={styles.tokenFooter}>
                   {activeReceipt.units && !isEducation && (
-                    <Text style={styles.tokenUnitsText}>Units: {activeReceipt.units}</Text>
+                    <Text style={styles.tokenUnitsText}>
+                      Units: {activeReceipt.units}
+                    </Text>
                   )}
                   {activeReceipt.serialNumber && (
-                    <Text style={styles.tokenUnitsText}>Serial: {activeReceipt.serialNumber}</Text>
+                    <Text style={styles.tokenUnitsText}>
+                      Serial: {activeReceipt.serialNumber}
+                    </Text>
                   )}
                   <Pressable
-                    style={({ pressed }) => [styles.tokenCopyBtn, pressed && styles.pressed]}
+                    style={({ pressed }) => [
+                      styles.tokenCopyBtn,
+                      pressed && styles.pressed,
+                    ]}
                     onPress={handleCopyToken}
                   >
                     <Ionicons
-                      name={tokenCopied ? 'checkmark' : 'copy-outline'}
+                      name={tokenCopied ? "checkmark" : "copy-outline"}
                       size={14}
-                      color={tokenCopied ? Palette.tertiary : '#FFFFFF'}
+                      color={tokenCopied ? Palette.tertiary : "#FFFFFF"}
                     />
                     <Text style={styles.tokenCopyBtnText}>
-                      {tokenCopied ? 'Copied' : (isEducation ? 'Copy PIN' : 'Copy Token')}
+                      {tokenCopied
+                        ? "Copied"
+                        : isEducation
+                          ? "Copy PIN"
+                          : "Copy Token"}
                     </Text>
                   </Pressable>
                 </View>
@@ -145,19 +214,61 @@ export const ReceiptModal: React.FC = () => {
                 >
                   <Text style={styles.refText}>{activeReceipt.reference}</Text>
                   <Ionicons
-                    name={refCopied ? 'checkmark' : 'copy-outline'}
+                    name={refCopied ? "checkmark" : "copy-outline"}
                     size={13}
-                    color={refCopied ? Palette.tertiary : Palette.onSurfaceMuted}
+                    color={
+                      refCopied ? Palette.tertiary : Palette.onSurfaceMuted
+                    }
                   />
                 </Pressable>
               </View>
 
               <View style={styles.divider} />
 
-              <View style={styles.detailRow}>
-                <Text style={styles.detailLabel}>Service</Text>
-                <Text style={styles.detailVal}>{activeReceipt.title}</Text>
-              </View>
+              {isDataBundle && dataDetails ? (
+                <>
+                  <View style={styles.detailRow}>
+                    <Text style={styles.detailLabel}>Data Plan</Text>
+                    <Text
+                      style={[
+                        styles.detailVal,
+                        { flex: 1, textAlign: "right", marginLeft: 8 },
+                      ]}
+                      numberOfLines={2}
+                    >
+                      {dataDetails.planDisplay}
+                    </Text>
+                  </View>
+
+                  <View style={styles.divider} />
+
+                  <View style={styles.detailRow}>
+                    <Text style={styles.detailLabel}>Bundle Type</Text>
+                    <Text style={styles.detailVal}>
+                      {dataDetails.bundleType}
+                    </Text>
+                  </View>
+
+                  <View style={styles.divider} />
+
+                  <View style={styles.detailRow}>
+                    <Text style={styles.detailLabel}>Duration</Text>
+                    <Text
+                      style={[
+                        styles.detailVal,
+                        { color: Palette.tertiary, fontWeight: "700" },
+                      ]}
+                    >
+                      {dataDetails.duration}
+                    </Text>
+                  </View>
+                </>
+              ) : (
+                <View style={styles.detailRow}>
+                  <Text style={styles.detailLabel}>Service</Text>
+                  <Text style={styles.detailVal}>{activeReceipt.title}</Text>
+                </View>
+              )}
 
               <View style={styles.divider} />
 
@@ -173,7 +284,9 @@ export const ReceiptModal: React.FC = () => {
                   <View style={styles.divider} />
                   <View style={styles.detailRow}>
                     <Text style={styles.detailLabel}>Convenience Fee</Text>
-                    <Text style={styles.detailVal}>₦{activeReceipt.fee.toLocaleString()}</Text>
+                    <Text style={styles.detailVal}>
+                      ₦{activeReceipt.fee.toLocaleString()}
+                    </Text>
                   </View>
                 </>
               )}
@@ -202,11 +315,90 @@ export const ReceiptModal: React.FC = () => {
               </View>
             </View>
 
+            {receiptNotice && (
+              <Text style={styles.receiptNoticeText}>{receiptNotice}</Text>
+            )}
+
             {/* Action Buttons */}
             <View style={styles.actionsBox}>
+              {isDataBundle && (
+                <>
+                  <Button
+                    title={
+                      imageActionBusy === "share"
+                        ? "Preparing Image..."
+                        : "Share Image Receipt"
+                    }
+                    disabled={imageActionBusy !== null}
+                    onPress={async () => {
+                      try {
+                        setImageActionBusy("share");
+                        setReceiptNotice(null);
+                        await shareDataReceiptAsImage(
+                          dataReceiptRef,
+                          activeReceipt,
+                        );
+                      } catch (err: any) {
+                        setReceiptNotice(
+                          err?.message || "Could not share receipt image.",
+                        );
+                      } finally {
+                        setImageActionBusy(null);
+                      }
+                    }}
+                    variant="secondary"
+                    leftIcon={
+                      <Ionicons
+                        name="share-social-outline"
+                        size={18}
+                        color={Palette.onSurface}
+                      />
+                    }
+                    style={{ marginBottom: Spacing.two }}
+                  />
+
+                  <Button
+                    title={
+                      imageActionBusy === "download"
+                        ? "Saving Image..."
+                        : "Download Image Receipt"
+                    }
+                    disabled={imageActionBusy !== null}
+                    onPress={async () => {
+                      try {
+                        setImageActionBusy("download");
+                        setReceiptNotice(null);
+                        const res = await downloadDataReceiptAsImage(
+                          dataReceiptRef,
+                          activeReceipt,
+                        );
+                        if (res.saved && res.message) {
+                          setReceiptNotice(res.message);
+                        }
+                      } catch (err: any) {
+                        setReceiptNotice(
+                          err?.message || "Could not save receipt image.",
+                        );
+                      } finally {
+                        setImageActionBusy(null);
+                      }
+                    }}
+                    variant="secondary"
+                    leftIcon={
+                      <MaterialIcons
+                        name="file-download"
+                        size={18}
+                        color={Palette.onSurface}
+                      />
+                    }
+                    style={{ marginBottom: Spacing.two }}
+                  />
+                </>
+              )}
+
               <Button
                 title="Done"
-                onPress={closeReceipt}
+                onPress={handleCloseReceipt}
                 variant="primary"
                 style={{ marginBottom: Spacing.two }}
               />
@@ -214,9 +406,17 @@ export const ReceiptModal: React.FC = () => {
               {isElectricity && (
                 <Button
                   title="Download Receipt (PDF)"
-                  onPress={() => shareOrDownloadElectricityReceipt(activeReceipt)}
+                  onPress={() =>
+                    shareOrDownloadElectricityReceipt(activeReceipt)
+                  }
                   variant="secondary"
-                  leftIcon={<MaterialIcons name="download" size={18} color={Palette.onSurface} />}
+                  leftIcon={
+                    <MaterialIcons
+                      name="download"
+                      size={18}
+                      color={Palette.onSurface}
+                    />
+                  }
                   style={{ marginBottom: Spacing.two }}
                 />
               )}
@@ -226,17 +426,29 @@ export const ReceiptModal: React.FC = () => {
                   title="View & Print Exam Slip"
                   onPress={() => setShowExamSlip(true)}
                   variant="secondary"
-                  leftIcon={<MaterialIcons name="print" size={18} color={Palette.onSurface} />}
+                  leftIcon={
+                    <MaterialIcons
+                      name="print"
+                      size={18}
+                      color={Palette.onSurface}
+                    />
+                  }
                   style={{ marginBottom: Spacing.two }}
                 />
               )}
 
-              {!isElectricity && !isEducation && (
+              {!isDataBundle && !isElectricity && !isEducation && (
                 <Button
                   title="Share Receipt"
                   onPress={handleShareGeneric}
                   variant="secondary"
-                  leftIcon={<Ionicons name="share-social-outline" size={18} color={Palette.onSurface} />}
+                  leftIcon={
+                    <Ionicons
+                      name="share-social-outline"
+                      size={18}
+                      color={Palette.onSurface}
+                    />
+                  }
                 />
               )}
             </View>
@@ -250,9 +462,9 @@ export const ReceiptModal: React.FC = () => {
           visible={showExamSlip}
           onClose={() => setShowExamSlip(false)}
           voucher={{
-            examBody: String(activeReceipt.network || 'WAEC'),
+            examBody: String(activeReceipt.network || "WAEC"),
             planLabel: activeReceipt.title,
-            pin: activeReceipt.token || '',
+            pin: activeReceipt.token || "",
             serialNumber: activeReceipt.serialNumber,
             reference: activeReceipt.reference,
             candidatePhone: activeReceipt.recipient,
@@ -268,207 +480,227 @@ export const ReceiptModal: React.FC = () => {
   );
 };
 
-const getStyles = (Palette: PaletteType, isDark: boolean = true) => StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.85)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: Spacing.four,
-  },
-  container: {
-    width: '100%',
-    maxWidth: 400,
-    backgroundColor: Palette.surface,
-    borderRadius: Rounded.xxl,
-    maxHeight: '90%',
-    borderWidth: 1,
-    borderColor: Palette.borderHigh,
-    paddingHorizontal: Spacing.four,
-    paddingVertical: Spacing.five,
-  },
-  scrollContent: {
-    alignItems: 'center',
-  },
-  successIconOuter: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
-    backgroundColor: 'rgba(0, 208, 132, 0.2)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: Spacing.three,
-  },
-  successIconInner: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    backgroundColor: Palette.tertiary,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  receiptTitle: {
-    fontSize: 20,
-    fontWeight: '800',
-    color: Palette.onSurface,
-    textAlign: 'center',
-    marginBottom: 4,
-  },
-  receiptSubtitle: {
-    fontSize: 13,
-    color: Palette.onSurfaceMuted,
-    textAlign: 'center',
-    marginBottom: Spacing.four,
-  },
-  amountBanner: {
-    width: '100%',
-    backgroundColor: Palette.surfaceLow,
-    borderRadius: Rounded.lg,
-    padding: Spacing.three,
-    alignItems: 'center',
-    marginBottom: Spacing.three,
-    borderWidth: 1,
-    borderColor: Palette.border,
-  },
-  amountBannerLabel: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: Palette.onSurfaceMuted,
-    letterSpacing: 1,
-  },
-  amountBannerValue: {
-    fontSize: 28,
-    fontWeight: '800',
-    color: Palette.onSurface,
-    marginTop: 2,
-    fontVariant: ['tabular-nums'],
-  },
-  bundleTitleBannerValue: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: Palette.primaryLight,
-    textAlign: 'center',
-  },
-  tokenCard: {
-    width: '100%',
-    backgroundColor: isDark ? 'rgba(37, 99, 235, 0.15)' : '#EFF6FF',
-    borderRadius: Rounded.lg,
-    padding: Spacing.three,
-    marginBottom: Spacing.three,
-    borderWidth: 1.5,
-    borderColor: isDark ? 'rgba(147, 197, 253, 0.3)' : '#BFDBFE',
-  },
-  tokenHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    marginBottom: 6,
-  },
-  tokenHeaderTitle: {
-    fontSize: 11,
-    fontWeight: '800',
-    color: isDark ? Palette.primaryLight : '#1D4ED8',
-    letterSpacing: 0.8,
-  },
-  tokenCodeContainer: {
-    backgroundColor: isDark ? 'rgba(15, 19, 28, 0.75)' : '#FFFFFF',
-    borderRadius: Rounded.md,
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-    marginVertical: 4,
-    borderWidth: 1,
-    borderColor: isDark ? 'rgba(255, 255, 255, 0.12)' : '#DBEAFE',
-    alignItems: 'center',
-  },
-  tokenValue: {
-    fontSize: 18,
-    fontWeight: '800',
-    color: isDark ? '#FFFFFF' : '#0F172A',
-    letterSpacing: 1.5,
-    fontVariant: ['tabular-nums'],
-    fontFamily: Platform.select({ ios: 'Courier', default: 'monospace' }),
-  },
-  tokenFooter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: 6,
-  },
-  tokenUnitsText: {
-    fontSize: 12,
-    color: isDark ? Palette.onSurfaceVariant : '#334155',
-    fontWeight: '700',
-  },
-  tokenCopyBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: isDark ? Palette.primary : '#2563EB',
-    paddingHorizontal: Spacing.two,
-    paddingVertical: 6,
-    borderRadius: Rounded.sm,
-  },
-  tokenCopyBtnText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
-  detailsCard: {
-    width: '100%',
-    backgroundColor: Palette.surfaceLow,
-    borderRadius: Rounded.lg,
-    padding: Spacing.three,
-    marginBottom: Spacing.four,
-  },
-  detailRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 5,
-  },
-  detailLabel: {
-    fontSize: 12,
-    color: Palette.onSurfaceMuted,
-  },
-  detailVal: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: Palette.onSurface,
-  },
-  highlightVal: {
-    color: Palette.primaryLight,
-    fontWeight: '700',
-  },
-  refCopyRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  refText: {
-    fontSize: 11,
-    color: Palette.onSurfaceVariant,
-    fontWeight: '700',
-  },
-  divider: {
-    height: 1,
-    backgroundColor: Palette.border,
-    marginVertical: 2,
-  },
-  successPill: {
-    backgroundColor: 'rgba(0, 208, 132, 0.15)',
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: Rounded.full,
-  },
-  successPillText: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: Palette.tertiary,
-  },
-  actionsBox: {
-    width: '100%',
-  },
-  pressed: {
-    opacity: 0.8,
-  },
-});
+const getStyles = (Palette: PaletteType, isDark: boolean = true) =>
+  StyleSheet.create({
+    backdrop: {
+      flex: 1,
+      backgroundColor: "rgba(0, 0, 0, 0.85)",
+      justifyContent: "center",
+      alignItems: "center",
+      padding: Spacing.four,
+    },
+    container: {
+      width: "100%",
+      maxWidth: 400,
+      backgroundColor: Palette.surface,
+      borderRadius: Rounded.xxl,
+      maxHeight: "90%",
+      borderWidth: 1,
+      borderColor: Palette.borderHigh,
+      paddingHorizontal: Spacing.four,
+      paddingVertical: Spacing.five,
+    },
+    scrollContent: {
+      alignItems: "center",
+    },
+    successIconOuter: {
+      width: 68,
+      height: 68,
+      borderRadius: 34,
+      backgroundColor: "rgba(0, 208, 132, 0.2)",
+      alignItems: "center",
+      justifyContent: "center",
+      marginBottom: Spacing.three,
+    },
+    successIconInner: {
+      width: 48,
+      height: 48,
+      borderRadius: 24,
+      backgroundColor: Palette.tertiary,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    receiptTitle: {
+      fontSize: 20,
+      fontWeight: "800",
+      color: Palette.onSurface,
+      textAlign: "center",
+      marginBottom: 4,
+    },
+    receiptSubtitle: {
+      fontSize: 13,
+      color: Palette.onSurfaceMuted,
+      textAlign: "center",
+      marginBottom: Spacing.four,
+    },
+    amountBanner: {
+      width: "100%",
+      backgroundColor: Palette.surfaceLow,
+      borderRadius: Rounded.lg,
+      padding: Spacing.three,
+      alignItems: "center",
+      marginBottom: Spacing.three,
+      borderWidth: 1,
+      borderColor: Palette.border,
+    },
+    amountBannerLabel: {
+      fontSize: 11,
+      fontWeight: "700",
+      color: Palette.onSurfaceMuted,
+      letterSpacing: 1,
+    },
+    amountBannerValue: {
+      fontSize: 28,
+      fontWeight: "800",
+      color: Palette.onSurface,
+      marginTop: 2,
+      fontVariant: ["tabular-nums"],
+    },
+    bundleTitleBannerValue: {
+      fontSize: 22,
+      fontWeight: "800",
+      color: Palette.primaryLight,
+      textAlign: "center",
+    },
+    bundleSubMeta: {
+      fontSize: 12,
+      fontWeight: "700",
+      color: Palette.tertiary,
+      marginTop: 4,
+      textAlign: "center",
+    },
+    offscreenCapture: {
+      position: "absolute",
+      left: -2000,
+      top: 0,
+    },
+    receiptNoticeText: {
+      fontSize: 12,
+      fontWeight: "700",
+      color: Palette.tertiary,
+      marginBottom: Spacing.two,
+      textAlign: "center",
+    },
+    tokenCard: {
+      width: "100%",
+      backgroundColor: isDark ? "rgba(37, 99, 235, 0.15)" : "#EFF6FF",
+      borderRadius: Rounded.lg,
+      padding: Spacing.three,
+      marginBottom: Spacing.three,
+      borderWidth: 1.5,
+      borderColor: isDark ? "rgba(147, 197, 253, 0.3)" : "#BFDBFE",
+    },
+    tokenHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      marginBottom: 6,
+    },
+    tokenHeaderTitle: {
+      fontSize: 11,
+      fontWeight: "800",
+      color: isDark ? Palette.primaryLight : "#1D4ED8",
+      letterSpacing: 0.8,
+    },
+    tokenCodeContainer: {
+      backgroundColor: isDark ? "rgba(15, 19, 28, 0.75)" : "#FFFFFF",
+      borderRadius: Rounded.md,
+      paddingVertical: 10,
+      paddingHorizontal: 12,
+      marginVertical: 4,
+      borderWidth: 1,
+      borderColor: isDark ? "rgba(255, 255, 255, 0.12)" : "#DBEAFE",
+      alignItems: "center",
+    },
+    tokenValue: {
+      fontSize: 18,
+      fontWeight: "800",
+      color: isDark ? "#FFFFFF" : "#0F172A",
+      letterSpacing: 1.5,
+      fontVariant: ["tabular-nums"],
+      fontFamily: Platform.select({ ios: "Courier", default: "monospace" }),
+    },
+    tokenFooter: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      marginTop: 6,
+    },
+    tokenUnitsText: {
+      fontSize: 12,
+      color: isDark ? Palette.onSurfaceVariant : "#334155",
+      fontWeight: "700",
+    },
+    tokenCopyBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      backgroundColor: isDark ? Palette.primary : "#2563EB",
+      paddingHorizontal: Spacing.two,
+      paddingVertical: 6,
+      borderRadius: Rounded.sm,
+    },
+    tokenCopyBtnText: {
+      fontSize: 11,
+      fontWeight: "700",
+      color: "#FFFFFF",
+    },
+    detailsCard: {
+      width: "100%",
+      backgroundColor: Palette.surfaceLow,
+      borderRadius: Rounded.lg,
+      padding: Spacing.three,
+      marginBottom: Spacing.four,
+    },
+    detailRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      paddingVertical: 5,
+    },
+    detailLabel: {
+      fontSize: 12,
+      color: Palette.onSurfaceMuted,
+    },
+    detailVal: {
+      fontSize: 12,
+      fontWeight: "600",
+      color: Palette.onSurface,
+    },
+    highlightVal: {
+      color: Palette.primaryLight,
+      fontWeight: "700",
+    },
+    refCopyRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+    },
+    refText: {
+      fontSize: 11,
+      color: Palette.onSurfaceVariant,
+      fontWeight: "700",
+    },
+    divider: {
+      height: 1,
+      backgroundColor: Palette.border,
+      marginVertical: 2,
+    },
+    successPill: {
+      backgroundColor: "rgba(0, 208, 132, 0.15)",
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+      borderRadius: Rounded.full,
+    },
+    successPillText: {
+      fontSize: 10,
+      fontWeight: "800",
+      color: Palette.tertiary,
+    },
+    actionsBox: {
+      width: "100%",
+    },
+    pressed: {
+      opacity: 0.8,
+    },
+  });
